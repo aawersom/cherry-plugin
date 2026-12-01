@@ -7,7 +7,7 @@
   // Build version (semantic) — shown ONLY in Lampa Settings → «Cherry · vX.Y.Z» so a TV can
   // confirm it loaded the latest plugin (Lampa caches plugins). Bump on every deploy:
   // patch (0.9.1→0.9.2) for fixes, minor (0.9.x→0.10.0) for features.
-  var CHERRY_VERSION = '0.13.80';
+  var CHERRY_VERSION = '0.13.81';
 
   // ============================================================
   // CONFIG — user sets these after deploying their proxy
@@ -9499,10 +9499,14 @@ function _sukList(cat, query, page, sort) {
 }
 // A release's poster = the first picture of its description (image hosts vary: imagetwist, imgccc, 1img, wasabi…).
 // Shown through the VPS — those hosts are not in the router's VPN list and the home ISP may block them; links are kept
-// across sessions (`cherry_suk_posters`, release → image, ≤ 800; '' = none: the drawn poster, no second fetch).
-var _SUK_POSTERS = 'cherry_suk_posters', _sukPosters = null, _sukSaveT = 0, _sukQueue = [], _sukBusy = 0;
+// across sessions (`cherry_suk_posters2`, release → image, ≤ 800; '' = none: the drawn poster, no second fetch). The
+// v0.13.78–80 map (`cherry_suk_posters`) kept viewer-page links as pictures — it is dropped, not migrated.
+var _SUK_POSTERS = 'cherry_suk_posters2', _sukPosters = null, _sukSaveT = 0, _sukQueue = [], _sukBusy = 0;
 function _sukPosterMap() {
-    if (!_sukPosters) { var m = Lampa.Storage.get(_SUK_POSTERS, {}); _sukPosters = (m && typeof m === 'object' && !Array.isArray(m)) ? m : {}; }
+    if (!_sukPosters) {
+        if (Lampa.Storage.get('cherry_suk_posters', '')) Lampa.Storage.set('cherry_suk_posters', '');
+        var m = Lampa.Storage.get(_SUK_POSTERS, {}); _sukPosters = (m && typeof m === 'object' && !Array.isArray(m)) ? m : {};
+    }
     return _sukPosters;
 }
 function _sukRemember(id, img) {
@@ -9525,6 +9529,24 @@ function _sukPoster(img, title) {
     if (!img) return _textPoster(title);
     return PROXY_URL_2 ? _proxyVia(PROXY_URL_2, img) : buildProxyUrl(img, null, true);
 }
+// Half the page pictures are an image host's VIEWER page behind an «.jpg» link (porn-pig, pig69, imagetwist… — 20 of 40,
+// TV 2026-12-01: no poster). The link is asked once: a picture → its body is dropped unread, the link stays; a page →
+// its og:image (38 of 40 pages carry one); neither → '' (the drawn poster).
+function _sukDirect(img) {
+    if (!img) return Promise.resolve('');
+    var ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+    var timer = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (e) {} }, 15000);
+    return fetch(_sukPoster(img), ctl ? { signal: ctl.signal } : {}).then(function (r) {
+        var ct = r.headers.get('Content-Type') || '';
+        if (/^image\//i.test(ct)) { try { if (ctl) ctl.abort(); else if (r.body) r.body.cancel(); } catch (e) {} return img; }
+        if (!/html/i.test(ct)) return '';
+        return r.text().then(function (html) {
+            var m = html.match(/<meta[^>]+(?:property|name)="(?:og|twitter):image"[^>]+content="(https?:[^"]+)"/i) ||
+                    html.match(/<meta[^>]+content="(https?:[^"]+)"[^>]+(?:property|name)="(?:og|twitter):image"/i);
+            return m ? _sukUnesc(m[1]) : '';
+        });
+    }).then(function (u) { clearTimeout(timer); return u; }, function () { clearTimeout(timer); return null; });   // null = not answered
+}
 function _sukPump() {
     while (_sukBusy < 4 && _sukQueue.length) {
         var job = _sukQueue.shift();
@@ -9537,7 +9559,11 @@ function _sukPump() {
                 _sukPump();
             }
             // a failed fetch is not remembered (the next showing tries again); an answered page is, picture or not
-            function page() { cherryFetch(_SUK + 'view/' + job.id).then(function (html) { done(_sukImg(html), true); }, function () { done('', false); }); }
+            function page() {
+                cherryFetch(_SUK + 'view/' + job.id).then(function (html) {
+                    return _sukDirect(_sukImg(html)).then(function (img) { done(img || '', img !== null); });
+                }, function () { done('', false); });
+            }
             // a JAV code in the name → the studio's cover (DMM) by r18.dev, whose content id is irregular (snos00462,
             // ssis839, 118abf200 — built by hand it lands on DMM's «now printing»); no code / unknown to r18 → the page
             var code = _javCode(job.title);
