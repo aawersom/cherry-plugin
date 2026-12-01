@@ -7,7 +7,7 @@
   // Build version (semantic) — shown ONLY in Lampa Settings → «Cherry · vX.Y.Z» so a TV can
   // confirm it loaded the latest plugin (Lampa caches plugins). Bump on every deploy:
   // patch (0.9.1→0.9.2) for fixes, minor (0.9.x→0.10.0) for features.
-  var CHERRY_VERSION = '0.13.79';
+  var CHERRY_VERSION = '0.13.80';
 
   // ============================================================
   // CONFIG — user sets these after deploying their proxy
@@ -9115,8 +9115,9 @@ function _jopaPages(html, page, itemsLen) {
 }
 
 // ---- Pornolab (torrent tracker, added v0.13.66) ----
-// The largest base there is (studio site-rips by year, Russian, JAV, special interest), behind a login. Only the session
-// cookie (bb_data, valid a year) is kept, in Lampa storage — never the password, never in this public file. Every
+// The largest base there is (studio site-rips by year, Russian, JAV, special interest), behind a login. The session
+// cookie (bb_data) and, since v0.13.80, the login itself are kept in this device's Lampa storage (`_PL_AUTH`) — never in
+// this public file. Every
 // request goes through the VPS proxy, which carries the cookie (`cookie=`) and hands back the one a login sets
 // (`noredirect=1` → X-Set-Cookie). A card is a tracker.php row (50 a page): title, size, seeds; its poster is the first
 // image of the topic, fetched when the card is drawn (`lazyThumb`). Play = Lampa's own torrent screen → TorrServer, which
@@ -9140,36 +9141,71 @@ function _plFetch(u, opts) {
         }).catch(function (e) { clearTimeout(timer); reject(e); });
     });
 }
-// Asks the owner for login + password (once, however many callers wait), keeps only the session cookie. Called ONLY by
-// an explicit action — the channel tile (before its screen opens) and Enter on a release. A prompt opened from a loading
-// grid lost the remote to the screen Lampa activates right after (keys went to the grid behind the keyboard, TV
-// 2026-11-16), and background callers (posters, the all-channel search) popped it at random moments.
+// login.php → the session cookie, kept. A plain-text body keeps the POST a simple request (no preflight); the proxy
+// posts it as a form. No cookie in the answer = the tracker said no ('pornolab: login refused').
+function _plSignIn(user, pass) {
+    var body = 'login_username=' + encodeURIComponent(user) + '&login_password=' + encodeURIComponent(pass) +
+        '&login=' + encodeURIComponent('Вход');
+    return _plFetch(_plProxy(_PL + 'login.php', '&noredirect=1'), { method: 'POST', body: body }).then(function (x) {
+        var m = (x.r.headers.get('X-Set-Cookie') || '').match(/(?:^|;\s*)(bb_data=[^;]+)/);
+        if (!m) throw new Error('pornolab: login refused');
+        Lampa.Storage.set(_PL_COOKIE, m[1]);
+        return m[1];
+    });
+}
+// The login is kept on this device (owner 2026-12-01: «сделай так, чтобы больше не разлогинивался») — a session the
+// tracker ended is renewed silently, no prompt. Base64 only keeps it out of plain sight in storage dumps; it is not
+// encryption. Another login does not end this one (two logins, both sessions live — checked 2026-12-01).
+var _PL_AUTH = 'cherry_pl_auth', _plRenewing = null;
+function _plSaved() {
+    try {
+        var s = decodeURIComponent(escape(atob(Lampa.Storage.get(_PL_AUTH, '') || ''))).split('\n');
+        return s.length === 2 && s[0] && s[1] ? s : null;
+    } catch (e) { return null; }
+}
+// No saved login → Error('pornolab: login'). A refused one (password changed) is forgotten, so the tile asks again.
+// A network failure is passed on as is — asking for a password would not help.
+function _plRenew() {
+    var s = _plSaved();
+    if (!s) return Promise.reject(new Error('pornolab: login'));
+    if (!_plRenewing) {
+        _plRenewing = _plSignIn(s[0], s[1]).catch(function (e) {
+            if (!/refused/.test(e.message)) throw e;
+            Lampa.Storage.set(_PL_AUTH, '');
+            throw new Error('pornolab: login');
+        });
+        var clear = function () { _plRenewing = null; };
+        _plRenewing.then(clear, clear);
+    }
+    return _plRenewing;
+}
+// The channel tile (before its screen opens) and Enter on a release: the saved login first, else ask the owner for login +
+// password (once, however many callers wait). Only an explicit action asks — a prompt opened from a loading grid lost
+// the remote to the screen Lampa activates right after (TV 2026-11-16), and background callers popped it at random.
 function _plLogin() {
     if (!PROXY_URL_2) return Promise.reject(new Error('pornolab: no VPS'));
     if (_plLoggingIn) return _plLoggingIn;
-    _plLoggingIn = new Promise(function (resolve, reject) {
-        function ask(title, done) {
-            Lampa.Input.edit({ title: title, value: '', free: true, nosave: true }, function (v) {
-                done(String(v == null ? '' : (v.value != null ? v.value : v)).trim());
-            });
-        }
-        ask('Pornolab: логин', function (user) {
-            if (!user) { Lampa.Controller.toggle('content'); reject(new Error('pornolab: no login')); return; }
-            ask('Pornolab: пароль', function (pass) {
-                Lampa.Controller.toggle('content');
-                if (!pass) { reject(new Error('pornolab: no password')); return; }
-                var body = 'login_username=' + encodeURIComponent(user) + '&login_password=' + encodeURIComponent(pass) +
-                    '&login=' + encodeURIComponent('Вход');
-                // a plain-text body keeps the POST a simple request (no preflight); the proxy posts it as a form
-                _plFetch(_plProxy(_PL + 'login.php', '&noredirect=1'), { method: 'POST', body: body }).then(function (x) {
-                    var m = (x.r.headers.get('X-Set-Cookie') || '').match(/(?:^|;\s*)(bb_data=[^;]+)/);
-                    if (!m) { Lampa.Noty.show('Pornolab: неверный логин или пароль', { style: 'warn' }); throw new Error('pornolab: login refused'); }
-                    Lampa.Storage.set(_PL_COOKIE, m[1]);
-                    resolve(m[1]);
-                }, function (e) {
-                    Lampa.Noty.show('Pornolab: сервер не отвечает — проверьте сеть', { style: 'warn' });
-                    throw e;
-                }).catch(reject);
+    _plLoggingIn = _plRenew().catch(function (e) {
+        if (e.message !== 'pornolab: login') { Lampa.Noty.show('Pornolab: сервер не отвечает — проверьте сеть', { style: 'warn' }); throw e; }
+        return new Promise(function (resolve, reject) {
+            function ask(title, done) {
+                Lampa.Input.edit({ title: title, value: '', free: true, nosave: true }, function (v) {
+                    done(String(v == null ? '' : (v.value != null ? v.value : v)).trim());
+                });
+            }
+            ask('Pornolab: логин', function (user) {
+                if (!user) { Lampa.Controller.toggle('content'); reject(new Error('pornolab: no login')); return; }
+                ask('Pornolab: пароль', function (pass) {
+                    Lampa.Controller.toggle('content');
+                    if (!pass) { reject(new Error('pornolab: no password')); return; }
+                    _plSignIn(user, pass).then(function (ck) {
+                        Lampa.Storage.set(_PL_AUTH, btoa(unescape(encodeURIComponent(user + '\n' + pass))));
+                        resolve(ck);
+                    }, function (e) {
+                        Lampa.Noty.show(/refused/.test(e.message) ? 'Pornolab: неверный логин или пароль' : 'Pornolab: сервер не отвечает — проверьте сеть', { style: 'warn' });
+                        reject(e);
+                    });
+                });
             });
         });
     });
@@ -9177,20 +9213,28 @@ function _plLogin() {
     _plLoggingIn.then(clear, clear);
     return _plLoggingIn;
 }
-// A page as the logged-in owner (windows-1251 → text). Never asks for the password: no session, or a login form instead
-// of the page (the session ended) → Error('pornolab: login'); the owner logs in again from the channel tile.
-function _plGet(u) {
+// A page as the logged-in owner (windows-1251 → text). Never asks for the password. No session, or a login form instead
+// of the page (the session ended) → the saved login renews it and the page is asked once more; without one →
+// Error('pornolab: login'), and the owner logs in again from the channel tile.
+function _plGet(u, renewed) {
     var ck = _plCookie();
-    if (!ck) return Promise.reject(new Error('pornolab: login'));
+    if (!ck) return renewed ? Promise.reject(new Error('pornolab: login')) : _plRenew().then(function () { return _plGet(u, true); });
     return _plFetch(_plProxy(u, '&cookie=' + encodeURIComponent(ck))).then(function (x) {
         if (!x.r.ok) throw new Error('pornolab: HTTP ' + x.r.status);
         var html = new TextDecoder('windows-1251').decode(x.b);
         if (html.indexOf('name="login_username"') === -1) return html;
         Lampa.Storage.set(_PL_COOKIE, '');
-        // one notice for the grid, its posters and the search that all hit it at once
-        if (Date.now() - _plEndedT > 60000) { _plEndedT = Date.now(); Lampa.Noty.show('Pornolab: сессия закончилась — откройте канал заново, чтобы войти', { style: 'warn' }); }
-        throw new Error('pornolab: login');
+        if (!renewed && _plSaved()) return _plRenew().then(function () { return _plGet(u, true); }, _plEnded);
+        _plEnded(new Error('pornolab: login'));
     });
+}
+// one notice for the grid, its posters and the search that all hit it at once
+function _plEnded(e) {
+    if (e.message === 'pornolab: login' && Date.now() - _plEndedT > 60000) {
+        _plEndedT = Date.now();
+        Lampa.Noty.show('Pornolab: сессия закончилась — откройте канал заново, чтобы войти', { style: 'warn' });
+    }
+    throw e;
 }
 function _plText(s) { return String(s || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim(); }
 // Non-video forums share the tracker (games, photos, comics, audio) — their rows are not cards.
@@ -9274,8 +9318,8 @@ SOURCES.push({
     // its login and cookies exist on the VPS proxy only — no VPS on this device, no channel
     disabled: !PROXY_URL_2,
     lazyThumb: true,
-    // no session → no request on its own; the channel tile asks for the login before the grid opens (`login`)
-    needsLogin: function () { return !_plCookie(); },
+    // no session and no saved login → no request on its own; the channel tile asks for the login before the grid opens
+    needsLogin: function () { return !_plCookie() && !_plSaved(); },
     login: function () { return _plLogin(); },
     cfg: {
         sorts: _cats('pop7:Популярное за неделю,pop32:Популярное за месяц,seeds:Самые раздаваемые,dl:Самые скачиваемые,fresh:Свежее'),
@@ -9316,8 +9360,11 @@ SOURCES.push({
             Lampa.Torrent.start({ title: video.title, Link: _plProxy(_PL + 'dl.php?t=' + t, '&cookie=' + encodeURIComponent(ck)), poster: video.thumb || '' },
                 { title: video.title, img: video.thumb || '' });
         }
-        var ck = _plCookie();
-        if (ck) go(ck); else _plLogin().then(go, function () {});
+        // TorrServer fetches dl.php itself: an ended session would reach it as a login page («не удалось получить HASH»).
+        // The topic page first — it renews an ended session with the saved login — then the link with the live cookie.
+        function cookieOrLogin() { var ck = _plCookie(); if (ck) go(ck); else _plLogin().then(go, function () {}); }
+        if (!_plSaved()) { cookieOrLogin(); return; }
+        _plGet(video.url).then(function () { go(_plCookie()); }, cookieOrLogin);
     }
 });
 
