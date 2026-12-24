@@ -7,7 +7,7 @@
   // Build version (semantic) — shown ONLY in Lampa Settings → «Cherry · vX.Y.Z» so a TV can
   // confirm it loaded the latest plugin (Lampa caches plugins). Bump on every deploy:
   // patch (0.9.1→0.9.2) for fixes, minor (0.9.x→0.10.0) for features.
-  var CHERRY_VERSION = '0.13.81';
+  var CHERRY_VERSION = '0.13.82';
 
   // ============================================================
   // CONFIG — user sets these after deploying their proxy
@@ -539,6 +539,17 @@
   // Watch-history state: Cherry videos played in this session by their Lampa timeline hash. Every position Lampa
   // saves for such a hash is mirrored into Hist (the Timeline listener in init).
   var _histByHash = {};
+
+  // Lampa restores player_speed on ready. Override it once for this launch only.
+  function _followCherrySpeed() {
+    var events = Lampa.Player && Lampa.Player.listener;
+    if (!events || !events.follow) return;
+    events.follow('ready', function (data) {
+      if (!data || !data.cherryNormalSpeed || !Lampa.PlayerVideo || !Lampa.PlayerVideo.speed) return;
+      data.cherryNormalSpeed = false;
+      Lampa.PlayerVideo.speed('default');
+    });
+  }
 
   // RESUME surface: every position Lampa saves passes through Lampa.Timeline.update, which announces it here —
   // the inner player while playing (saveTimeView), an external player on return (the Lampa app calls
@@ -1361,6 +1372,7 @@
 
       function launch(playUrl, playQuality) {
         Lampa.Player.play({
+          cherryNormalSpeed: (source && source.id || video.source) === 'pornhub',
           title:    video.title,
           url:      playUrl,
           poster:   video.thumb,
@@ -3085,6 +3097,7 @@
     );
 
     _followTimeline();
+    _followCherrySpeed();
 
     // Revoke HLS blob URLs on player close; push related panel if available (REQ-4).
     Lampa.Listener.follow('player', function (e) {
@@ -4516,20 +4529,27 @@ SOURCES.push({
         });
       }).catch(function () { return false; });
     }
-    // The proxied map on the proven edge + route, then keep only the qualities whose playlist answers:
-    // hls.js has no second chance after a 410/404 manifest, and Lampa plays the HIGHEST entry of the
-    // map regardless of `url`, so the map itself must hold only playable playlists.
+    // Check each rendition once. Give slower siblings 1.2s after the first success.
     function _map(hls, edge, viaCF) {
-      var quality = {}, labels = Object.keys(hls);
-      labels.forEach(function (lbl) { quality[lbl] = buildProxyUrl(edge(hls[lbl]), REF, viaCF); });
-      return Promise.all(labels.map(function (lbl) {
-        return fetch(quality[lbl]).then(function (r) { return r.ok ? r.text() : ''; })
-          .then(function (t) { return /^\s*#EXTM3U/.test(t); }).catch(function () { return false; });
-      })).then(function (okList) {
-        var playable = {};
-        labels.forEach(function (lbl, i) { if (okList[i]) playable[lbl] = quality[lbl]; });
-        var m = Object.keys(playable).length ? playable : quality;
-        return { url: bestQualityUrl(m), quality: m };
+      return new Promise(function (resolve) {
+        var labels = Object.keys(hls), left = labels.length, playable = {}, timer, done = false;
+        function finish() {
+          done = true;
+          clearTimeout(timer);
+          var url = bestQualityUrl(playable);
+          resolve(url ? { url: url, quality: playable } : null);
+        }
+        labels.forEach(function (label) {
+          var master = edge(hls[label]);
+          _delivers(master, viaCF).then(function (ok) {
+            if (done) return;
+            if (ok) {
+              playable[label] = buildProxyUrl(master, REF, viaCF);
+              if (!timer) timer = setTimeout(finish, 1200);
+            }
+            if (!--left) finish();
+          });
+        });
       });
     }
 
@@ -4544,12 +4564,10 @@ SOURCES.push({
         var hls = media.hls;
         if (!Object.keys(hls).length) return NONE;
         var top = bestQualityUrl(hls), alt = _otherEdge(top);
-        return _delivers(top, viaCF).then(function (ok) {
-          if (ok) return _map(hls, same, viaCF);
-          return (alt !== top ? _delivers(alt, viaCF) : Promise.resolve(false)).then(function (okAlt) {
-            if (okAlt) return _map(hls, _otherEdge, viaCF);
-            return rendersLeft > 0 ? _try(viaCF, rendersLeft - 1, true) : null;
-          });
+        return _map(hls, same, viaCF).then(function (result) {
+          return result || (alt !== top ? _map(hls, _otherEdge, viaCF) : null);
+        }).then(function (result) {
+          return result || (rendersLeft > 0 ? _try(viaCF, rendersLeft - 1, true) : null);
         });
       }, function () { return null; });
     }
