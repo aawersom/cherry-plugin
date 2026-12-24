@@ -7,7 +7,7 @@
   // Build version (semantic) — shown ONLY in Lampa Settings → «Cherry · vX.Y.Z» so a TV can
   // confirm it loaded the latest plugin (Lampa caches plugins). Bump on every deploy:
   // patch (0.9.1→0.9.2) for fixes, minor (0.9.x→0.10.0) for features.
-  var CHERRY_VERSION = '0.13.86';
+  var CHERRY_VERSION = '0.13.87';
 
   // ============================================================
   // CONFIG — user sets these after deploying their proxy
@@ -1267,6 +1267,42 @@
     });
   }
 
+  function _familyMatch(seed, items) {
+    function norm(t) { return String(t || '').toLowerCase().replace(/[^a-z0-9а-яё]/gi, ''); }
+    var title = norm(seed.title);
+    if (title.length < 10 || !(seed.duration > 0)) return null;
+    return (items || []).filter(function (v) {
+      return v.url && v.duration > 0 && Math.abs(seed.duration - v.duration) <= 3 &&
+        norm(v.title).indexOf(title) !== -1;
+    })[0] || null;
+  }
+
+  function _familyOffer(video, gen) {
+    var alt = sourceById('pornve'), activity = Lampa.Activity.active();
+    var timer;
+    var lookup = alt && !alt.disabled ? Promise.resolve().then(function () {
+      return alt.search(video.title, 1);
+    }).then(function (r) { return _familyMatch(video, r.items); }).catch(function () { return null; }) : Promise.resolve(null);
+    Promise.race([lookup, new Promise(function (r) { timer = setTimeout(function () { r(null); }, 5000); })]).then(function (candidate) {
+      clearTimeout(timer);
+      if (gen !== _playGen || activity !== Lampa.Activity.active()) return;
+      var choices = [{ title: Lampa.Lang.translate('cherry_find_copy'), action: 'search' }];
+      if (candidate) choices.unshift({ title: alt.name + ' · ' + candidate.title, subtitle: Lampa.Lang.translate('cherry_possible_copy'), action: 'candidate' });
+      Lampa.Select.show({
+        title: Lampa.Lang.translate('cherry_family_blocked'),
+        items: choices,
+        onBack: function () { Lampa.Controller.toggle('content'); },
+        onSelect: function (item) {
+          Lampa.Controller.toggle('content');
+          if (item.action === 'candidate' && candidate) {
+            candidate.source = alt.id;
+            playVideo(candidate, alt);
+          } else _findCopy(video);
+        }
+      });
+    });
+  }
+
   /** @param {Object=} opts { pickQuality: true } → the quality list (≤1080p) is offered before the player starts */
   function playVideo(video, source, opts) {
     // a torrent tracker's card is a release, not a stream: Lampa's torrent screen takes it (pornolab)
@@ -1435,9 +1471,9 @@
     }).catch(function (err) {
       if (gen !== _playGen) return;
       console.warn('[Cherry] getStream error:', err);
-      // A saved video that does not play also counts toward its «Недоступно» badge; the way out
-      // («Найти копию») lives in the card's long-press menu — no extra dialog here (owner: popups are noise).
+      // Record the failed original independently of any copy chosen afterwards.
       if (Fav.has(video)) try { Avail.record(video, false); } catch (e) {}
+      if (err && err.cherryRefused && source.id === 'familyporn') return _familyOffer(video, gen);
       Lampa.Noty.show(Lampa.Lang.translate(err && err.cherryRefused ? 'cherry_copy_hint' : 'cherry_error'), { style: 'warn' });
     });
   }
@@ -2062,6 +2098,12 @@
 
       promise.then(function (result) {
         if (page === 1 && result && result.siteRefused) {
+          if (src.id === 'hqporner' && _isAndroid() && Lampa.Android && Lampa.Android.openBrowser) {
+            var label = Lampa.Lang.translate('cherry_hq_browser');
+            resolve([toCard({ id: 'hq-browser', source: src.id, _hqBrowser: true,
+              title: label, thumb: _textPoster(label), url: 'https://hqporner.com/hdporn' })], 1);
+            return;
+          }
           _siteRefused = true;
           reject(new Error('site refused'));
           return;
@@ -2379,6 +2421,13 @@
     }
 
     function _card(ui, element) {
+      if (element._hqBrowser) {
+        ui.onEnter(function () {
+          try { Lampa.Android.openBrowser('https://hqporner.com/hdporn'); }
+          catch (e) { Lampa.Noty.show(Lampa.Lang.translate('cherry_hq_refused')); }
+        });
+        return;
+      }
       if (object.is_favorites && element.id != null) {
         _favCards[element.id + '@' + element.source] = ui.html;
         _availBadge(ui.html, Avail.dead(element));
@@ -2955,6 +3004,9 @@
       cherry_hq_refused:  { ru: 'HQPorner отклонил запрос. Попробуйте открыть канал позже.', en: 'HQPorner refused the request. Try opening the channel later.' },
       cherry_unavailable:       { ru: 'Недоступно',            en: 'Unavailable'          },
       cherry_find_copy:         { ru: 'Найти копию',           en: 'Find a copy'          },
+      cherry_hq_browser: { ru: 'Открыть HQPorner в браузере', en: 'Open HQPorner in browser' },
+      cherry_family_blocked: { ru: 'FamilyPorn не отдаёт видео', en: 'FamilyPorn video unavailable' },
+      cherry_possible_copy: { ru: 'Возможная копия · совпадают название и длительность', en: 'Possible copy · title and duration match' },
       cherry_copy_hint: { ru: 'Источник не отдаёт видео. Удерживайте ОК и выберите «Найти копию».', en: 'Video unavailable. Hold OK and choose “Find a copy”.' },
       cherry_watch_quality:     { ru: 'Смотреть в качестве…',  en: 'Watch in quality…'    },
       cherry_quality:           { ru: 'Качество',              en: 'Quality'              },
