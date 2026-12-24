@@ -7,7 +7,7 @@
   // Build version (semantic) — shown ONLY in Lampa Settings → «Cherry · vX.Y.Z» so a TV can
   // confirm it loaded the latest plugin (Lampa caches plugins). Bump on every deploy:
   // patch (0.9.1→0.9.2) for fixes, minor (0.9.x→0.10.0) for features.
-  var CHERRY_VERSION = '0.13.87';
+  var CHERRY_VERSION = '0.13.88';
 
   // ============================================================
   // CONFIG — user sets these after deploying their proxy
@@ -2098,12 +2098,6 @@
 
       promise.then(function (result) {
         if (page === 1 && result && result.siteRefused) {
-          if (src.id === 'hqporner' && _isAndroid() && Lampa.Android && Lampa.Android.openBrowser) {
-            var label = Lampa.Lang.translate('cherry_hq_browser');
-            resolve([toCard({ id: 'hq-browser', source: src.id, _hqBrowser: true,
-              title: label, thumb: _textPoster(label), url: 'https://hqporner.com/hdporn' })], 1);
-            return;
-          }
           _siteRefused = true;
           reject(new Error('site refused'));
           return;
@@ -2421,13 +2415,6 @@
     }
 
     function _card(ui, element) {
-      if (element._hqBrowser) {
-        ui.onEnter(function () {
-          try { Lampa.Android.openBrowser('https://hqporner.com/hdporn'); }
-          catch (e) { Lampa.Noty.show(Lampa.Lang.translate('cherry_hq_refused')); }
-        });
-        return;
-      }
       if (object.is_favorites && element.id != null) {
         _favCards[element.id + '@' + element.source] = ui.html;
         _availBadge(ui.html, Avail.dead(element));
@@ -3004,7 +2991,6 @@
       cherry_hq_refused:  { ru: 'HQPorner отклонил запрос. Попробуйте открыть канал позже.', en: 'HQPorner refused the request. Try opening the channel later.' },
       cherry_unavailable:       { ru: 'Недоступно',            en: 'Unavailable'          },
       cherry_find_copy:         { ru: 'Найти копию',           en: 'Find a copy'          },
-      cherry_hq_browser: { ru: 'Открыть HQPorner в браузере', en: 'Open HQPorner in browser' },
       cherry_family_blocked: { ru: 'FamilyPorn не отдаёт видео', en: 'FamilyPorn video unavailable' },
       cherry_possible_copy: { ru: 'Возможная копия · совпадают название и длительность', en: 'Possible copy · title and duration match' },
       cherry_copy_hint: { ru: 'Источник не отдаёт видео. Удерживайте ОК и выберите «Найти копию».', en: 'Video unavailable. Hold OK and choose “Find a copy”.' },
