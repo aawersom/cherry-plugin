@@ -7,7 +7,7 @@
   // Build version (semantic) — shown ONLY in Lampa Settings → «Cherry · vX.Y.Z» so a TV can
   // confirm it loaded the latest plugin (Lampa caches plugins). Bump on every deploy:
   // patch (0.9.1→0.9.2) for fixes, minor (0.9.x→0.10.0) for features.
-  var CHERRY_VERSION = '0.13.84';
+  var CHERRY_VERSION = '0.13.85';
 
   // ============================================================
   // CONFIG — user sets these after deploying their proxy
@@ -1170,6 +1170,20 @@
   // matched, so MX's position was dropped. Hand MX the form it returns (TV 2026-10-11).
   function _extPlayerUrl(u) { return u ? String(u).replace(/,/g, '%2C') : u; }
 
+  // MX sends Range: bytes=0-. The CF fallback rewrites HLS URLs but keeps the
+  // upstream Content-Range, so MX truncates the playlist in the middle of a URL.
+  // The configured VPS serves a whole playlist (200) and keeps CF as the CDN exit.
+  function _phExternalPlaylist(u) {
+    if (!u || !PROXY_URL_2 || PROXY_URL_2 === PROXY_URL || u.indexOf(PROXY_URL + '/proxy?') !== 0) return u;
+    try {
+      var target = new URL(new URL(u).searchParams.get('url'));
+      if (/(^|\.)phncdn\.com$/i.test(target.hostname) && /\.m3u8$/i.test(target.pathname)) {
+        return _proxyVia(PROXY_URL_2, u);
+      }
+    } catch (e) {}
+    return u;
+  }
+
   function _isProxied(u) {
     return !!u && ((PROXY_URL_3 && u.indexOf(PROXY_URL_3) === 0) || (PROXY_URL_2 && u.indexOf(PROXY_URL_2) === 0) || u.indexOf(PROXY_URL) === 0);
   }
@@ -1355,11 +1369,12 @@
           Object.keys(proxiedQuality).forEach(function (k) { proxiedQuality[k] = _viaProxy(proxiedQuality[k]); });
         }
         if (_isAndroid() && !_inner) {
-          // the Lampa app percent-encodes ',' in whatever it hands MX (TV 2026-10-16), and a CDN that checks its token
-          // with the literal comma (cfg.literalComma: tnaflix «secure=…==,exp») answers that with 403 — MX gets such a
-          // stream through the proxy, whose url= carries the comma encoded and sends it on raw
+          // Lampa encodes commas for MX. Relay tokens requiring literal commas (tnaflix).
           var lit = source && source.cfg && source.cfg.literalComma;
-          var ext = function (u) { return lit && String(u).indexOf(',') !== -1 ? _viaProxy(u) : _extPlayerUrl(u); };
+          var ext = function (u) {
+            if (source && source.id === 'pornhub') u = _phExternalPlaylist(u);
+            return lit && String(u).indexOf(',') !== -1 ? _viaProxy(u) : _extPlayerUrl(u);
+          };
           _finalUrl = ext(_finalUrl);
           Object.keys(proxiedQuality).forEach(function (k) { proxiedQuality[k] = ext(proxiedQuality[k]); });
         }
