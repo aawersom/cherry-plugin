@@ -7,7 +7,7 @@
   // Build version (semantic) — shown ONLY in Lampa Settings → «Cherry · vX.Y.Z» so a TV can
   // confirm it loaded the latest plugin (Lampa caches plugins). Bump on every deploy:
   // patch (0.9.1→0.9.2) for fixes, minor (0.9.x→0.10.0) for features.
-  var CHERRY_VERSION = '0.13.83';
+  var CHERRY_VERSION = '0.13.84';
 
   // ============================================================
   // CONFIG — user sets these after deploying their proxy
@@ -346,14 +346,14 @@
 
   // Can this URL deliver bytes? GET with a 2-byte Range (a CDN that refuses the token answers 4xx
   // before any body), bounded like every request; the body is dropped, never read.
-  function _probeOk(u, ms) {
+  function _probeOk(u, ms, inspect) {
     return new Promise(function (resolve) {
       var ctl = (typeof AbortController === 'function') ? new AbortController() : null;
       var timer = setTimeout(function () { try { if (ctl) ctl.abort(); } catch (e) {} resolve(false); }, ms || FETCH_TIMEOUT_MS);
       fetch(u, { headers: { Range: 'bytes=0-1' }, signal: ctl ? ctl.signal : undefined }).then(function (r) {
         clearTimeout(timer);
         try { if (ctl) ctl.abort(); } catch (e) {}
-        resolve(r.ok);
+        resolve(inspect ? inspect(r) : r.ok);
       }, function () { clearTimeout(timer); resolve(false); });
     });
   }
@@ -1145,11 +1145,17 @@
     function playable(st) { return st && (st.url || bestQualityUrl(st.quality)); }
     function once() {
       return Promise.resolve(source.getStream(video)).then(function (st) {
+        if (st && st.refused) {
+          var denied = new Error('source refused media');
+          denied.cherryRefused = true;
+          throw denied;
+        }
         if (!playable(st)) throw new Error('no stream');
         return st;
       });
     }
-    return once().catch(function () {
+    return once().catch(function (err) {
+      if (err && err.cherryRefused) throw err;
       return new Promise(function (r) { setTimeout(r, 1500); }).then(once);
     });
   }
@@ -1417,7 +1423,7 @@
       // A saved video that does not play also counts toward its «Недоступно» badge; the way out
       // («Найти копию») lives in the card's long-press menu — no extra dialog here (owner: popups are noise).
       if (Fav.has(video)) try { Avail.record(video, false); } catch (e) {}
-      Lampa.Noty.show(Lampa.Lang.translate('cherry_error'), { style: 'warn' });
+      Lampa.Noty.show(Lampa.Lang.translate(err && err.cherryRefused ? 'cherry_copy_hint' : 'cherry_error'), { style: 'warn' });
     });
   }
 
@@ -2494,7 +2500,7 @@
           action: 'fav'
         });
         // A saved video: look for the same upload on the other channels (first when it is dead).
-        if (isFav) {
+        if (isFav || element.source === 'familyporn' || element.source === 'hqporner') {
           var copyItem = { title: Lampa.Lang.translate('cherry_find_copy'), action: 'copy' };
           if (Avail.dead(element)) items.unshift(copyItem); else items.push(copyItem);
         }
@@ -2934,6 +2940,7 @@
       cherry_hq_refused:  { ru: 'HQPorner отклонил запрос. Попробуйте открыть канал позже.', en: 'HQPorner refused the request. Try opening the channel later.' },
       cherry_unavailable:       { ru: 'Недоступно',            en: 'Unavailable'          },
       cherry_find_copy:         { ru: 'Найти копию',           en: 'Find a copy'          },
+      cherry_copy_hint: { ru: 'Источник не отдаёт видео. Удерживайте ОК и выберите «Найти копию».', en: 'Video unavailable. Hold OK and choose “Find a copy”.' },
       cherry_watch_quality:     { ru: 'Смотреть в качестве…',  en: 'Watch in quality…'    },
       cherry_quality:           { ru: 'Качество',              en: 'Quality'              },
       cherry_add_fav:        { ru: 'Добавлено в избранное',  en: 'Added to favorites'    },
@@ -5793,22 +5800,22 @@ SOURCES.push({
   getStream: function(video) {
     return _hqPage(video.url).then(function(html) {
       // HQPorner loads its player via AJAX: url: '/blocks/altplayer.php?i=//mydaddy.cc/video/ID/'
-      var embedM = /url:\s*['"]\/blocks\/altplayer\.php\?i=\/\/mydaddy\.cc\/video\/([^'"\/]+)\//i.exec(html);
+      var embedM = /(?:\/blocks\/altplayer\.php\?i=|<iframe\b[^>]*?\s(?:data-)?src\s*=\s*['"])(?:https?:)?\/\/mydaddy\.cc\/video\/([a-z0-9._-]+)(?=[\/?'"])/i.exec(html.replace(/\\\//g, '/'));
       if (embedM) {
         return cherryFetch('https://mydaddy.cc/video/' + embedM[1] + '/').then(function(embedHtml) {
-          var clean = embedHtml.replace(/\\"/g, '"');
+          var clean = embedHtml.replace(/\\"/g, '"').replace(/\\\//g, '/').replace(/&amp;/g, '&');
           // bigcdn.cc serves multi-quality: //sN.bigcdn.cc/pubs/HASH/HEIGHT.mp4
           // Hash may contain dots (e.g. "6a14af53d51110.31758800") — use [^/\s"']+ instead of hex
-          var bigRe = /(?:https?:)?\/\/(s\d+\.bigcdn\.cc)\/pubs\/([^\/\s"']+)\/(\d{3,4})\.mp4/gi;
+          var bigRe = /(?:https?:)?\/\/(s\d+\.bigcdn\.cc)\/pubs\/([^\/\s"']+)\/(\d{3,4})\.mp4(\?[^"'\s<>\\]*)?/gi;
           var hashM = bigRe.exec(clean);
           if (hashM) {
-            var cdnHost = hashM[1], hash = hashM[2];
+            var hash = hashM[2];
             // Collect all heights present in the HTML to only offer existing qualities
             bigRe.lastIndex = 0;
             var seenHeights = {};
             var hm2;
             while ((hm2 = bigRe.exec(clean)) !== null) {
-              if (hm2[2] === hash) seenHeights[hm2[3]] = true;
+              if (hm2[2] === hash) seenHeights[hm2[3]] = hm2[0].replace(/^(?:https?:)?\/\//i, 'https://');
             }
             var heights = Object.keys(seenHeights).length ? Object.keys(seenHeights) : [hashM[3]];
             heights.sort(function(a, b) { return parseInt(a, 10) - parseInt(b, 10); });
@@ -5816,7 +5823,7 @@ SOURCES.push({
             // point (browser → proxied via buildProxyUrl, Android → raw device-IP fetch).
             var quality = {};
             heights.forEach(function(h) {
-              quality[h + 'p'] = 'https://' + cdnHost + '/pubs/' + hash + '/' + h + '.mp4';
+              quality[h + 'p'] = seenHeights[h];
             });
             var best = quality[heights[heights.length - 1] + 'p'];
             return { url: best, quality: quality };
@@ -5826,7 +5833,10 @@ SOURCES.push({
         }).catch(function() { return { url: '', quality: {} }; });
       }
       return extractStreams(html);
-    }).catch(function() { return { url: '', quality: {} }; });
+    }).catch(function(err) {
+      if (err && err.message === 'HTTP 403') return { url: '', quality: {}, refused: true };
+      return { url: '', quality: {} };
+    });
   },
 
   getModels: function(page) {
@@ -7177,17 +7187,26 @@ SOURCES.push({
                 return /^https?:\/\/images\.nubiles-porn\.com\//i.test(quality[label]);
             });
             if (!links.length) return stream;
+            var refused = false;
+            function mediaResponse(r) {
+                var invalid = r.ok && /^(?:text\/|image\/|application\/json)/i.test(r.headers.get('content-type') || '');
+                if (invalid || r.status === 403 || r.status === 404 || r.status === 410) refused = true;
+                return r.ok && !invalid;
+            }
             return Promise.all(links.map(function (label) {
                 var url = quality[label];
-                return _probeOk(url, 4000).then(function (ok) {
+                return _probeOk(url, 4000, mediaResponse).then(function (ok) {
                     if (ok) return;
                     var viaProxy = buildProxyUrl(url, video.url);
-                    return _probeOk(viaProxy, 4000).then(function (served) {
+                    return _probeOk(viaProxy, 4000, mediaResponse).then(function (served) {
                         if (served) quality[label] = viaProxy;
                         else delete quality[label];
                     });
                 });
-            })).then(function () { return { url: bestQualityUrl(quality), quality: quality }; });
+            })).then(function () {
+                var best = bestQualityUrl(quality);
+                return !best && refused ? { url: '', quality: {}, refused: true } : { url: best, quality: quality };
+            });
         }).catch(function () { return { url: '', quality: {} }; });
     }
 });
