@@ -7,7 +7,7 @@
   // Build version (semantic) — shown ONLY in Lampa Settings → «Cherry · vX.Y.Z» so a TV can
   // confirm it loaded the latest plugin (Lampa caches plugins). Bump on every deploy:
   // patch (0.9.1→0.9.2) for fixes, minor (0.9.x→0.10.0) for features.
-  var CHERRY_VERSION = '0.13.85';
+  var CHERRY_VERSION = '0.13.86';
 
   // ============================================================
   // CONFIG — user sets these after deploying their proxy
@@ -4551,14 +4551,22 @@ SOURCES.push({
       if (!line) return '';
       try { return new URL(line, base).href; } catch (e) { return ''; }
     }
+    // BRAVIA / MX: an fMP4 playlist passed the byte probe but reached EOS in
+    // 8s for a 423s video. Another render of the same page offers MPEG-TS.
+    var requireTS = _isAndroid() && !_innerPlayerSelected();
+    function _fragmented(text) {
+      return requireTS && /#EXT-X-MAP:|\.m4s(?:[?#\s]|%3f|$)/i.test(text);
+    }
     function _delivers(master, viaCF) {
       var mu = buildProxyUrl(master, REF, viaCF);
       return _getText(mu).then(function (m) {
+        if (_fragmented(m)) return false;
         var next = _firstUri(m, mu);
         if (!next) return false;
         // a master lists media playlists; a single-rendition playlist lists segments directly
         if (!/\.m3u8/i.test(decodeURIComponent(next))) return _probeOk(next);
         return _getText(next).then(function (t) {
+          if (_fragmented(t)) return false;
           var seg = _firstUri(t, next);
           return seg ? _probeOk(seg) : false;
         });
