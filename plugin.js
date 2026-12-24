@@ -7,7 +7,7 @@
   // Build version (semantic) — shown ONLY in Lampa Settings → «Cherry · vX.Y.Z» so a TV can
   // confirm it loaded the latest plugin (Lampa caches plugins). Bump on every deploy:
   // patch (0.9.1→0.9.2) for fixes, minor (0.9.x→0.10.0) for features.
-  var CHERRY_VERSION = '0.13.82';
+  var CHERRY_VERSION = '0.13.83';
 
   // ============================================================
   // CONFIG — user sets these after deploying their proxy
@@ -44,6 +44,8 @@
     // Streams are on mydaddy.cc / *.bigcdn.cc (both already → VPS), so page+stream
     // co-locate on the VPS egress IP.
     'hqporner.com': 1, 'www.hqporner.com': 1,
+    // Analdin: keep the feed, video page and get_file on the same configured VPS.
+    'analdin.com': 1, 'www.analdin.com': 1,
     // tizam.org: rate-limits rapid sequential CF datacenter requests
     'tv4.tizam.org': 1,
     // pornone/porntrex: Deno — KVS IP-bound tokens require page+CDN on same fixed IP
@@ -185,6 +187,8 @@
   };
 
   var _ANDROID_FORCE_PROXY = {
+    // Keep native Android access when there is no VPS. The CF route returns HTTP 403.
+    'analdin.com': !!PROXY_URL_2, 'www.analdin.com': !!PROXY_URL_2,
     'hqporner.com': 1, 'www.hqporner.com': 1,
     // hqporner's player embed (mydaddy.cc) + its CDN (*.bigcdn.cc) block the device home IP
     // (mydaddy returns a 181-byte stub → no stream → "doesn't open"). Force both through the
@@ -2036,6 +2040,11 @@
       }
 
       promise.then(function (result) {
+        if (page === 1 && result && result.siteRefused) {
+          _siteRefused = true;
+          reject(new Error('site refused'));
+          return;
+        }
         var m = mapResult(result);
         // Search: relevance-rank per page (site search is often date-, not relevance-sorted).
         // Applied BEFORE the explicit client sort so a chosen sort (longest/A-Z) still wins.
@@ -2291,7 +2300,9 @@
     // Page loader: page 1 = the first screen (seeds the dedup set); a later page keeps only cards
     // not seen yet, and a page with no new card ends the list (sites that clamp / wrap / ignore
     // the page param). Favorites + history are single-page local lists.
+    var _siteRefused = false;
     function _load(page, ok, fail, append) {
+      if (page === 1) _siteRefused = false;
       if (page > 1 && (object.is_favorites || object.is_history)) { ok([], page); return; }
       if (page === 1) _seenIds = {};
       _gridLoad(object, page, function (items, total) {
@@ -2307,6 +2318,7 @@
     // Empty state: a load failure is distinct from «nothing found»; favorites get a persistent
     // hint. (Lampa's Empty adds its own «Обновить» button, which re-runs the load.)
     function _emptyState(reason) {
+      if (_siteRefused) return { descr: Lampa.Lang.translate('cherry_hq_refused') };
       return { descr: Lampa.Lang.translate(reason === 'error' ? 'cherry_load_error'
         : (object.is_favorites ? 'cherry_fav_empty_hint' : (object.query ? 'cherry_search_empty' : 'cherry_empty'))) };
     }
@@ -2919,6 +2931,7 @@
       cherry_loading:     { ru: 'Загрузка…',           en: 'Loading…'           },
       cherry_error:       { ru: 'Ошибка загрузки',     en: 'Load error'         },
       cherry_load_error:  { ru: 'Не удалось загрузить. Проверьте соединение.', en: 'Failed to load. Check your connection.' },
+      cherry_hq_refused:  { ru: 'HQPorner отклонил запрос. Попробуйте открыть канал позже.', en: 'HQPorner refused the request. Try opening the channel later.' },
       cherry_unavailable:       { ru: 'Недоступно',            en: 'Unavailable'          },
       cherry_find_copy:         { ru: 'Найти копию',           en: 'Find a copy'          },
       cherry_watch_quality:     { ru: 'Смотреть в качестве…',  en: 'Watch in quality…'    },
@@ -5182,27 +5195,34 @@ SOURCES.push({
   getStream: function(video) {
     var pageUrl = video.url;
     if (!pageUrl) return Promise.resolve({ url: '', quality: {} });
-    return cherryFetch(pageUrl).then(function(html) {
-      var hashM = html.match(/(?:EHH|hash)\s*[=:]\s*['"]([0-9a-f]{32})['"]/i);
-      if (!hashM) throw new Error('eporner: hash not found');
-      var raw = hashM[1];
-      var computed = [raw.slice(0,8), raw.slice(8,16), raw.slice(16,24), raw.slice(24,32)]
-        .map(function(c) { return parseInt(c, 16).toString(36); }).join('');
-      var xhrUrl = 'https://www.eporner.com/xhr/video/' + video.id +
-        '?hash=' + computed + '&device=generic&domain=www.eporner.com&fallback=false';
-      return cherryFetch(xhrUrl);
-    }).then(function(text) {
-      var data = JSON.parse(text);
-      var mp4 = data.sources && data.sources.mp4;
-      if (!mp4) return { url: '', quality: {} };
-      var quality = {};
-      Object.keys(mp4).forEach(function(lbl) {
-        if (mp4[lbl] && mp4[lbl].src) quality[lbl] = mp4[lbl].src;
+    // Both the page and its JSON request must use the same route. A proxy may return
+    // HTTP 200 with a tiny redirect page, which the regular network retry cannot detect.
+    function resolveOn(read) {
+      return read(pageUrl).then(function(html) {
+        var hashM = html.match(/(?:EHH|hash)\s*[=:]\s*['"]([0-9a-f]{32})['"]/i);
+        if (!hashM) throw new Error('eporner: hash not found');
+        var raw = hashM[1];
+        var computed = [raw.slice(0,8), raw.slice(8,16), raw.slice(16,24), raw.slice(24,32)]
+          .map(function(c) { return parseInt(c, 16).toString(36); }).join('');
+        var xhrUrl = 'https://www.eporner.com/xhr/video/' + video.id +
+          '?hash=' + computed + '&device=generic&domain=www.eporner.com&fallback=false';
+        return read(xhrUrl);
+      }).then(function(text) {
+        var data = JSON.parse(text);
+        var mp4 = data.sources && data.sources.mp4;
+        if (!mp4) throw new Error('eporner: missing MP4 sources');
+        var quality = {};
+        Object.keys(mp4).forEach(function(lbl) {
+          if (mp4[lbl] && mp4[lbl].src) quality[lbl] = mp4[lbl].src;
+        });
+        if (!Object.keys(quality).length) throw new Error('eporner: empty MP4 sources');
+        return { url: bestQualityUrl(quality), quality: quality };
       });
-      return { url: bestQualityUrl(quality), quality: quality };
-    }).catch(function() {
+    }
+    return resolveOn(cherryFetch).catch(function() {
+      if (_isAndroid() && /^https:\/\/(?:www\.)?eporner\.com\//i.test(pageUrl)) return resolveOn(_nativeFetch);
       return { url: '', quality: {} };
-    });
+    }).catch(function() { return { url: '', quality: {} }; });
   },
 
   getModels: function(page) {
@@ -5229,6 +5249,17 @@ SOURCES.push({
 });
 
 // ---- xHamster (added v0.13.21) ----
+// Without a configured VPS the worker may return 503 (xHamster) or 520 (PornVe).
+// Retry a failed proxy page on Android only when native wasn't already attempted.
+// Only use this for public pages, never to move an IP-bound player token to another route.
+function _retryNativePage(url, error) {
+    if (PROXY_URL_2 || !_isAndroid() || !_forceProxyAndroid(url)) throw error;
+    return _nativeFetch(url);
+}
+function _pageWithNativeRetry(url) {
+    return cherryFetch(url).catch(function (error) { return _retryNativePage(url, error); });
+}
+
 // Every listing page embeds its cards as JSON (`window.initials` → …videoThumbProps[]): title
 // (xhamster.com: the uploader's original titles; ru.xhamster.com machine-translates them), pageURL, duration (s), views, thumbURL (webp),
 // trailerFallbackUrl (h264 hover clip; trailerURL is AV1 — TV WebViews can't decode it).
@@ -5381,7 +5412,7 @@ SOURCES.push({
     search: function (query, page) {
         var p = page || 1;
         var url = 'https://xhamster.com/search/' + encodeURIComponent(query) + (p > 1 ? '?page=' + p : '');
-        return cherryFetch(url).then(function (html) {
+        return _pageWithNativeRetry(url).then(function (html) {
             var items = _xhCards(html);
             return { items: items, total_pages: _xhPages(html, p, items.length) };
         }).catch(function () { return { items: [], total_pages: 0 }; });
@@ -5389,7 +5420,7 @@ SOURCES.push({
 
     browse: function (category, page, sortId) {
         var p = page || 1;
-        return cherryFetch(_xhUrl(category, p, sortId)).then(function (html) {
+        return _pageWithNativeRetry(_xhUrl(category, p, sortId)).then(function (html) {
             var items = _xhCards(html);
             return { items: items, total_pages: _xhPages(html, p, items.length) };
         }).catch(function () { return { items: [], total_pages: 0 }; });
@@ -5398,7 +5429,7 @@ SOURCES.push({
     // «Похожие» = the player's own relatedVideos list on the video page (JSON).
     getRelated: function (video) {
         if (!video || !video.url) return Promise.resolve([]);
-        return cherryFetch(_origPage(video.url)).then(function (html) {
+        return _pageWithNativeRetry(_origPage(video.url)).then(function (html) {
             var root = _xhInitials(html);
             var rel = root && root.xplayerPluginSettings && root.xplayerPluginSettings.relatedVideos;
             if (!rel || !rel.length) return [];
@@ -5417,7 +5448,9 @@ SOURCES.push({
     //      (_TPL_.av1.mp4.m3u8) — black screen on TVs without AV1 decode — so try the H.264
     //      twin first (path-token hosts serve it; key= hosts answer 403 → keep AV1).
     getStream: function (video) {
-        return cherryFetch(video.url).then(function (html) {
+        return cherryFetch(video.url).catch(function (error) {
+            return _retryNativePage(video.url, error);
+        }).then(function (html) {
             // 0) the deciphered H.264 HLS master (2026-10-11: the open page carries only ≤720p H.264 MP4 and an AV1
             //    master; the full H.264 ladder up to 1080p sits in the hex-encoded player sources).
             var h264Hls = _xhH264Hls(html);
@@ -5428,7 +5461,12 @@ SOURCES.push({
             if (Object.keys(quality).length) return { url: bestQualityUrl(quality), quality: quality };
             var m = /<link rel="preload" href="(https:\/\/[a-z0-9.-]+\.xhcdn\.com\/[^"]+\.m3u8)"/.exec(html) ||
                     /"(https:(?:\\\/\\\/|\/\/)[a-z0-9.-]+\.xhcdn\.com(?:\\\/|\/)[^"]+?\.m3u8)"/.exec(html);
-            if (!m) return { url: '', quality: {} };
+            // Mobile pages can omit the preload entirely but keep the HTML video source.
+            if (!m) {
+                var direct = /src="(https:\/\/video[a-z0-9.-]*\.xhcdn\.com\/[^"]+?(\d{3,4})p\.h264\.mp4(?:\?[^"]*)?)"/i.exec(html);
+                if (direct) quality[direct[2] + 'p'] = direct[1].replace(/&amp;/g, '&');
+                return { url: bestQualityUrl(quality), quality: quality };
+            }
             var hls = m[1].replace(/\\\//g, '/');
             var h264 = hls.replace('.av1.mp4.m3u8', '.h264.mp4.m3u8');
             if (h264 === hls) {
@@ -5448,14 +5486,14 @@ SOURCES.push({
     // Pornstar index /pornstars/{p} (547 pages, 60/page) — JSON like the cards (…pornstarListProps.pornstars[]).
     getModels: function (page) {
         var p = page || 1;
-        return cherryFetch('https://xhamster.com/pornstars' + (p > 1 ? '/' + p : '')).then(_xhModels)
+        return _pageWithNativeRetry('https://xhamster.com/pornstars' + (p > 1 ? '/' + p : '')).then(_xhModels)
             .catch(function () { return []; });
     },
 
     browseByModel: function (modelUrl, page) {
         var p = page || 1;
         var url = modelUrl.replace(/\/+$/, '') + (p > 1 ? '/' + p : '');
-        return cherryFetch(url).then(function (html) {
+        return _pageWithNativeRetry(url).then(function (html) {
             var items = _xhCards(html);
             return { items: items, total_pages: _xhPages(html, p, items.length) };
         }).catch(function () { return { items: [], total_pages: 0 }; });
@@ -5633,6 +5671,25 @@ SOURCES.push({
 
 
 // ---- HQPorner ----
+// Keep the embed and its signed CDN URLs on the same proxy. For the public HTML
+// pages only, allow Android's native route when the proxy cannot load the site.
+function _hqPage(url) {
+  function checked(html) {
+    if (/<title[^>]*>\s*Just a moment/i.test(html)) throw new Error('HTTP 403');
+    return html;
+  }
+  return cherryFetch(url).then(checked).catch(function (err) {
+    if (!_isAndroid() || !/^https:\/\/(?:www\.)?hqporner\.com\//i.test(url)) throw err;
+    return _nativeFetch(url).then(checked).catch(function (nativeErr) {
+      throw err.message === 'HTTP 403' ? err : nativeErr;
+    });
+  });
+}
+function _hqEmpty(err) {
+  var result = { items: [], total_pages: 0 };
+  if (err && err.message === 'HTTP 403') result.siteRefused = true;
+  return result;
+}
 SOURCES.push({
   id: 'hqporner',
   name: 'HQPorner',
@@ -5641,9 +5698,9 @@ SOURCES.push({
   _parseCards: function(html) {
     var items = [];
     var seen = {};
-    // Cards are in <section class="box feature"> blocks; skip first (site header)
+    // The part before the first section is the header. Each section may hold a card.
     var raw = html.split('<section class="box feature"');
-    for (var i = 2; i < raw.length; i++) {
+    for (var i = 1; i < raw.length; i++) {
       var block = raw[i];
       var hrefMatch = block.match(/href="((?:https?:\/\/hqporner\.com)?\/hdporn\/[^"]+)"/);
       if (!hrefMatch) continue;
@@ -5694,10 +5751,10 @@ SOURCES.push({
     var self = this;
     var p = page || 1;
     var url = 'https://hqporner.com/?q=' + encodeURIComponent(query) + '&p=' + p;
-    return cherryFetch(url).then(function(html) {
+    return _hqPage(url).then(function(html) {
       var items = self._parseCards(html);
       return { items: items, total_pages: _derivePages(items.length, p, 50) };
-    }).catch(function() { return { items: [], total_pages: 0 }; });
+    }).catch(_hqEmpty);
   },
 
   cfg: { categories: _cats('4k-porn:4K porn,1080p-porn:1080p porn,60fps-porn:60 FPS porn,amateur:Amateur,anal-sex-hd:Anal,asian:Asian,babe:Babe,bdsm:BDSM,beach-porn:Beach,big-ass:Big ass,big-dick:Big dick,big-tits:Big tits,bisexual:Bisexual,blonde:Blonde,blowjob:Blowjob,bondage:Bondage,brunette:Brunette,casting:Casting,creampie:Creampie,cumshot:Cumshot,deepthroat:Deepthroat,ebony:Ebony,fetish:Fetish,fingering:Fingering,fisting:Fisting,gangbang:Gangbang,group-sex:Group sex,hairy-pussy:Hairy pussy,handjob:Handjob,hentai:Hentai,interracial:Interracial,japanese-girls-porn:Japanese,latina:Latina,lesbian:Lesbian,long-hair:Long hair,masturbation:Masturbation,mature:Mature,milf:MILF,old-and-young:Old and young,orgasm:Orgasm,orgy:Orgy,outdoor:Outdoor,pickup:Pickup,pov:POV,public:Public,pussy-licking:Pussy licking,redhead:Redhead,russian:Russian,porn-massage:Sex massage,sex-parties:Sex party,shaved-pussy:Shaved pussy,shemale:Shemale,small-tits:Small tits,squirt:Squirt,stockings:Stockings,tattooed:Tattooed,teen-porn:Teen porn,threesome:Threesome,vintage:Vintage'),
@@ -5717,13 +5774,13 @@ SOURCES.push({
       var base = 'https://hqporner.com/' + (sort || 'hdporn');
       url = p > 1 ? base + '/' + p : base;
     }
-    return cherryFetch(url).then(function(html) {
+    return _hqPage(url).then(function(html) {
       var items = self._parseCards(html);
       // Generous forward window; the cross-page dedup guard caps it cleanly at the real
       // end. (The old `/hdporn/N` page-number scrape matched the leading digits of video
       // SLUGS, e.g. /hdporn/82041-... → 82041, producing a huge bogus total_pages.)
       return { items: items, total_pages: _derivePages(items.length, p, 50) };
-    }).catch(function() { return { items: [], total_pages: 0 }; });
+    }).catch(_hqEmpty);
   },
 
   // «Similar HD porn» box on the video page (no related before 2026-10-07).
@@ -5734,7 +5791,7 @@ SOURCES.push({
   },
 
   getStream: function(video) {
-    return cherryFetch(video.url).then(function(html) {
+    return _hqPage(video.url).then(function(html) {
       // HQPorner loads its player via AJAX: url: '/blocks/altplayer.php?i=//mydaddy.cc/video/ID/'
       var embedM = /url:\s*['"]\/blocks\/altplayer\.php\?i=\/\/mydaddy\.cc\/video\/([^'"\/]+)\//i.exec(html);
       if (embedM) {
@@ -5774,7 +5831,7 @@ SOURCES.push({
 
   getModels: function(page) {
     if ((page || 1) > 1) return Promise.resolve([]);   // /girls is a single page
-    return cherryFetch('https://hqporner.com/girls').then(function(html) {
+    return _hqPage('https://hqporner.com/girls').then(function(html) {
       var sec = html; var gi = html.indexOf('<span>Girls</span>');
       if (gi >= 0) sec = html.slice(gi, html.indexOf('</section>', gi));
       var items = []; var re = /<a href="(\/actress\/[^"]+)" class="sidebar-link[^"]*">([^<]+)<\/a>/g; var m;
@@ -5786,10 +5843,10 @@ SOURCES.push({
   browseByModel: function(modelUrl, page) {
     var self = this; var p = page || 1;
     var url = p > 1 ? modelUrl + '/' + p : modelUrl;
-    return cherryFetch(url).then(function(html) {
+    return _hqPage(url).then(function(html) {
       var items = self._parseCards(html);
       return { items: items, total_pages: _derivePages(items.length, p, 50) };
-    }).catch(function(){ return { items: [], total_pages: 0 }; });
+    }).catch(_hqEmpty);
   }
 });
 
@@ -6924,7 +6981,7 @@ SOURCES.push({
         // tried earlier re-serve page 1; only page 1 was ever shown.
         var p = page || 1;
         var url = 'https://pornve.com/search/' + q + '/' + (p > 1 ? '?from_videos=' + p : '');
-        return cherryFetch(url).then(function (html) {
+        return _pageWithNativeRetry(url).then(function (html) {
             var items = _pornveCards(html);
             return { items: items, total_pages: _derivePages(items.length, p, 20) };
         }).catch(function () { return { items: [], total_pages: 0 }; });
@@ -6944,7 +7001,7 @@ SOURCES.push({
         if (s && url.indexOf('sort_by=') === -1) {
             url += (url.indexOf('?') >= 0 ? '&' : '?') + 'sort_by=' + s;
         }
-        return cherryFetch(url).then(function (html) {
+        return _pageWithNativeRetry(url).then(function (html) {
             var items = _pornveCards(html);
             return { items: items, total_pages: _pornvePages(items.length, p) };
         }).catch(function () { return { items: [], total_pages: 0 }; });
@@ -6960,7 +7017,7 @@ SOURCES.push({
         var p = page || 1;
         var url = p > 1 ? 'https://pornve.com/models/' + p + '/'
                         : 'https://pornve.com/models/';
-        return cherryFetch(url).then(function (html) {
+        return _pageWithNativeRetry(url).then(function (html) {
             return _parseModelIndex(html, {
                 hrefRx: /href="(https?:\/\/pornve\.com\/models\/[a-z][a-z0-9-]+\/)"/g,
                 nameRx: [/title="([^"]+)"/, /alt="([^"]+)"/],
@@ -6973,7 +7030,7 @@ SOURCES.push({
         var p = page || 1;
         var u = modelUrl.replace(/\/+$/, '');
         var url = p > 1 ? u + '/' + p + '/' : u + '/';
-        return cherryFetch(url).then(function (html) {
+        return _pageWithNativeRetry(url).then(function (html) {
             var items = _pornveCards(html);
             return { items: items, total_pages: _pornvePages(items.length, p) };
         }).catch(function () { return { items: [], total_pages: 0 }; });
@@ -7112,7 +7169,25 @@ SOURCES.push({
 
     getStream: function (video) {
         return cherryFetch(video.url).then(function (html) {
-            return _kvsFlashvarsQuality(html);
+            var stream = _kvsFlashvarsQuality(html);
+            // Some sponsored cards point at a dead MP4. Their separate get_file
+            // reporting URL serves a tracking GIF, not an alternative video.
+            var quality = stream.quality || {};
+            var links = Object.keys(quality).filter(function (label) {
+                return /^https?:\/\/images\.nubiles-porn\.com\//i.test(quality[label]);
+            });
+            if (!links.length) return stream;
+            return Promise.all(links.map(function (label) {
+                var url = quality[label];
+                return _probeOk(url, 4000).then(function (ok) {
+                    if (ok) return;
+                    var viaProxy = buildProxyUrl(url, video.url);
+                    return _probeOk(viaProxy, 4000).then(function (served) {
+                        if (served) quality[label] = viaProxy;
+                        else delete quality[label];
+                    });
+                });
+            })).then(function () { return { url: bestQualityUrl(quality), quality: quality }; });
         }).catch(function () { return { url: '', quality: {} }; });
     }
 });
